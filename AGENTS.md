@@ -419,11 +419,10 @@ Flag anything that violates these. They encode invariants a generic reviewer wil
 - **Accela owns City-record status (v4.6, `api/accela.js`, Brian 2026-10-13).** Email finds,
   Accela updates: the Permit Listener's email scan discovers new items and puts their City record
   numbers on the board; from then on every milestone whose `ref` holds a City record
-  (`LDIRL-…`, `LDPLAT-…`, matched by `REF_RE`) takes its **status** from Accela Citizen Access
-  (`aca-prod.accela.com/CHARLOTTE`, public pages, no login, no key). The board calls
+  (`LDIRL-…`, `LDPLAT-…`, matched by `REF_RE`) takes its **status** from Accela. The board calls
   `POST /api/accela {k, op:'sync'}` on every load; a Vercel cron (`vercel.json`, daily 10:00 UTC,
   before the 7:30 ET listener) runs the same sync. The sync reads the Drive JSON, looks each record
-  up (record page + the page's own `GetProcessingData` / `GetBuildCapTree` calls), and saves through
+  up, and saves through
   the feed as editor `"Accela"`: `status`, `started` (only when blank) and a compact `accela` block
   `{rec,status,type,opened,asOf,board,why,step,stepStatus,stepDate,owns}`. Rules to enforce:
   - **Approval signal:** done = record status approved/issued/closed/complete…, **or** the
@@ -444,6 +443,18 @@ Flag anything that violates these. They encode invariants a generic reviewer wil
     `accelaOwned(p,c)` also requires the block's record number to still be on the project, and the
     sync clears (`accela: null`) any block whose ref was removed or moved — a stale block must never
     keep a step locked.
+  - **How records are read (2026-12-15).** Since about 2026-12-08 the public Accela Citizen Access record pages
+    (`aca-prod.accela.com/CHARLOTTE`) sit behind a Cloudflare bot check (HTTP 403 "Just a moment…"). **Never try to
+    get past it** (browser user agents, headless browsers, challenge solvers, proxies); flag any change that does.
+    When the `ACCELA_APP_ID` / `ACCELA_APP_SECRET` / `ACCELA_USERNAME` / `ACCELA_PASSWORD` env vars are set (Vercel
+    only, never in the repo; `ACCELA_ENVIRONMENT` defaults to `PROD`), `lookupApi()` reads Accela's official
+    Construct API: `GET /v4/records?customId=`, then the record's `workflowTasks`, `workflowTasks/histories` and
+    `related`, signed in with the password grant as TTV's own Civic ID (scope `records`, agency `CHARLOTTE`).
+    Tokens last 15 min and refresh tokens 8 h, so each run signs in once and the four parallel look-ups share it.
+    `apiTasks()` turns the tasks into the same objects `parseProcessing()` builds from the page (state
+    complete/active/null, history by date, `current` = reviewer + City due for an open step), so every rule below
+    applies unchanged; a step comment is kept only when the City shows it to "All ACA Users". Without the env vars
+    `lookupPage()` (the original page read) runs. Each record carries `via: 'api' | 'page'` in the live response.
   - **No review steps, no status:** a lookup whose Processing Status call fails or comes back empty
     is not `ok` and writes nothing (record status alone would turn an approved LDIRL back into
     "submitted"). Failed lookups are retried after 2 minutes, not on every load.

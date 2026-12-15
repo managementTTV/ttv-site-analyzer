@@ -11,9 +11,13 @@
 //                      current even on days nobody opens the board; then the due-date reminder email
 //                      (api/permit-reminders.js) from the synced state.
 //
-// What is read: Accela's public record page (no login — "Login is NOT required for searching any
-// project/application information"), plus the two calls that page itself makes to fill its Processing
-// Status and Related Records tabs. The City reviewer assigned to an open step (task.current) rides only the
+// What is read: since about 2026-12-08 the public record pages sit behind a Cloudflare bot check (HTTP 403,
+// "Just a moment…"), so a server can no longer read them, and we don't try to get past it. When the ACCELA_* env
+// vars are set, records are read through Accela's official Construct API instead (lookupApi): the record, its
+// workflow tasks and their history (the same Processing Status the page shows), and its related records, signed
+// in as TTV's own Civic ID with the password grant (tokens last 15 min and refresh tokens 8 h, so a daily cron
+// signs in each run). Without those vars the old page read (lookupPage) runs unchanged. Either way the output has
+// the same shape. The City reviewer assigned to an open step (task.current) rides only the
 // live response and the reminder email; the block written back to Drive carries no names and nothing more
 // than the City already publishes. County records (R-TH-… building permits) are not in the public
 // search (re-checked 2026-10-13 on aca-prod.accela.com/MECKLENBURG) — they stay email-driven.
@@ -23,7 +27,7 @@ const AGENCY = 'CHARLOTTE';
 const ORIGIN = 'https://aca-prod.accela.com';
 const UA = 'Mozilla/5.0 (TTV permitting board; read-only status check)';
 const REF_RE = /\b(LD[A-Z]{2,6}|ZV|ZUP|CPB|RSVA)-(\d{4})-(\d{3,7})\b/i;
-const MAX_REFS = 25;            // one record page + two small calls each; a sync never fans out further
+const MAX_REFS = 25;            // one record page + two small calls each (API: a search + three calls); a sync never fans out further
 const CACHE_MS = 10 * 60 * 1000; // per-instance memo so a burst of board loads costs Accela one lookup
 const MISS_MS = 2 * 60 * 1000;   // a failed / not-found lookup is retried after 2 min, not on every load
 // One clock for a sync, from t0 (just before the Drive read; maxDuration 60 counts from about there). Each step has a
@@ -219,48 +223,156 @@ function reqSignal(stop){
   return c.signal;
 }
 
+// ── Accela Construct API (official; used when the ACCELA_* env vars are set) ─────────────────────────────
+// ACCELA_APP_ID / ACCELA_APP_SECRET: a citizen app on developer.accela.com. ACCELA_USERNAME / ACCELA_PASSWORD: the
+// Civic ID it signs in as (read-only use). ACCELA_ENVIRONMENT defaults to PROD, ACCELA_SCOPE to records (the scope the
+// records endpoints name). Set in Vercel, never in the repo.
+const API = 'https://apis.accela.com';
+const AUTH = 'https://auth.accela.com/oauth2/token';
+const apiEnv = () => process.env.ACCELA_ENVIRONMENT || 'PROD';
+export const apiReady = () => !!(process.env.ACCELA_APP_ID && process.env.ACCELA_APP_SECRET
+  && process.env.ACCELA_USERNAME && process.env.ACCELA_PASSWORD);
+
+// One sign-in shared by the four look-ups running at once; reused until a minute before it expires.
+let tok = null;   // { p: Promise<string>, until: ms }
+function apiToken(stop){
+  if(tok && Date.now() < tok.until) return tok.p;
+  const p = (async () => {
+    const body = new URLSearchParams({ grant_type: 'password', client_id: process.env.ACCELA_APP_ID,
+      client_secret: process.env.ACCELA_APP_SECRET, username: process.env.ACCELA_USERNAME,
+      password: process.env.ACCELA_PASSWORD, scope: process.env.ACCELA_SCOPE || 'records', agency_name: AGENCY, environment: apiEnv() });
+    const r = await fetch(AUTH, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body, signal: reqSignal(stop) });
+    const j = await r.json().catch(() => null);
+    if(!r.ok || !j || !j.access_token){
+      const why = j && (j.error_description || j.message || j.error);
+      throw new Error('Accela sign-in failed' + (why ? ': ' + String(why).slice(0, 120) : ` (HTTP ${r.status})`));
+    }
+    const ttl = Math.max(60, (Number(j.expires_in) || 900) - 60) * 1000;
+    if(tok && tok.p === p) tok.until = Date.now() + ttl;
+    return j.access_token;
+  })();
+  tok = { p, until: Date.now() + 5 * 60 * 1000 };      // provisional; set from expires_in once it answers
+  p.catch(() => { if(tok && tok.p === p) tok = null; });  // a failed sign-in is tried again by the next look-up
+  return p;
+}
+
+async function apiGet(path, stop){
+  const t = await apiToken(stop);
+  const r = await fetch(API + path, { signal: reqSignal(stop),
+    headers: { Authorization: t, Accept: 'application/json', 'x-accela-appid': process.env.ACCELA_APP_ID } });
+  const j = await r.json().catch(() => null);
+  if(!r.ok || !j){
+    const where = path.split('?')[0].replace(/^\/v4\/records\/[^/]+/, '/v4/records/…');
+    throw new Error(`Accela API ${where} HTTP ${r.status}${j && j.message ? ' — ' + String(j.message).slice(0, 120) : ''}`);
+  }
+  return Array.isArray(j.result) ? j.result : j.result ? [j.result] : [];
+}
+
+const apiText = o => { const v = o == null ? '' : typeof o === 'object' ? (o.text || o.value || '') : String(o); return v.trim() || null; };
+const apiDate = s => { const m = /^(\d{4}-\d{2}-\d{2})/.exec(String(s || '')); return m ? m[1] : null; };
+
+// Workflow tasks + their history → the same task objects parseProcessing() builds from the page's Processing Status.
+// state: complete | active | null (not started), as the page's step icons. history: every status the step was marked
+// with, by date. current: for an open step the reviewer and the City's own due date (status null while it's assigned
+// and not yet marked, like the page's "TBD" entry); otherwise the step's own last status. Comments only when the City
+// shows them to all ACA users, as the public page did.
+export function apiTasks(tasks, hist){
+  return (tasks || []).map(k => {
+    const name = String(k.description || '').trim();
+    const state = k.isCompleted === 'Y' ? 'complete' : k.isActive === 'Y' ? 'active' : null;
+    const history = (hist || []).filter(h => String(h.description || '').trim() === name)
+      .map(h => ({ status: apiText(h.status), date: apiDate(h.statusDate) })).filter(h => h.status);
+    const st = apiText(k.status), sd = apiDate(k.statusDate);
+    if(st && !history.some(h => h.status === st && h.date === sd)) history.push({ status: st, date: sd });
+    history.sort((a, b) => (a.date || '') < (b.date || '') ? -1 : (a.date || '') > (b.date || '') ? 1 : 0);
+    const open = state === 'active' && !st;
+    const current = state === 'active' || st
+      ? { status: open ? null : st, assignedTo: apiText(k.assignedUser), cityDue: apiDate(k.dueDate) } : null;
+    const pub = (k.commentPublicVisible || []).some(v => /all aca users/i.test(String(v)));
+    const comment = pub && k.comment ? text(k.comment).slice(0, 280) || null : null;
+    const task = { name, state, history, current, comment };
+    task.latest = last(task);
+    task.cityHolds = cityHolds(task);
+    return task;
+  });
+}
+
+async function lookupApi(ref, stop, out){
+  out.via = 'api';
+  const found = await apiGet(`/v4/records?customId=${encodeURIComponent(ref)}&limit=5`, stop);
+  const r = found.find(x => String(x.customId || '').toUpperCase() === ref.toUpperCase());
+  if(!r){ out.error = 'not found by the Accela API'; return; }
+  out.ref = r.customId;
+  out.status = apiText(r.status);
+  out.type = r.type ? (r.type.alias || r.type.text || r.type.value || null) : null;
+  out.project = (r.description || r.name) ? text(r.description || r.name).slice(0, 160) : null;
+  out.opened = apiDate(r.openedDate);
+  const id = encodeURIComponent(r.id);
+  const [tasks, hist, rel] = await Promise.allSettled([
+    apiGet(`/v4/records/${id}/workflowTasks`, stop),
+    apiGet(`/v4/records/${id}/workflowTasks/histories`, stop),
+    apiGet(`/v4/records/${id}/related`, stop)
+  ]);
+  if(tasks.status === 'fulfilled') out.tasks = apiTasks(tasks.value, hist.status === 'fulfilled' ? hist.value : []);
+  if(rel.status === 'fulfilled')
+    out.related = rel.value.map(x => ({ ref: cityRef(x.customId), type: x.type ? apiText(x.type) : null, project: null, opened: null }))
+      .filter((x, i, a) => x.ref && x.ref !== out.ref && a.findIndex(y => y.ref === x.ref) === i);
+  if(!out.opened) out.opened = out.tasks.flatMap(t => t.history.map(h => h.date)).filter(Boolean).sort()[0] || null;
+  // No review steps = no status (see lookupPage).
+  if(!out.tasks.length) out.error = 'review steps unavailable' + (tasks.status === 'rejected' ? ' (' + tasks.reason.message + ')' : '');
+  else out.ok = true;
+}
+
+// ── Accela Citizen Access public page (the original read; used when the API isn't configured) ───────────────────
+async function lookupPage(ref, stop, out){
+  out.via = 'page';
+  const jar = new Map();
+  // Follow redirects by hand: the record page's ASP.NET session is what the two tab calls read.
+  let url = out.url, res, page = '';
+  for(let hop = 0; hop < 6; hop++){
+    res = await fetch(url, { redirect: 'manual', headers: { 'User-Agent': UA, Cookie: cookieHeader(jar) }, signal: reqSignal(stop) });
+    keepCookies(jar, res);
+    const loc = res.headers.get('location');
+    if(res.status >= 300 && res.status < 400 && loc){ url = new URL(loc, url).href; continue; }
+    page = await res.text();
+    break;
+  }
+  if(!res || !res.ok) throw new Error('Accela HTTP ' + (res && res.status));
+  const rec = parseRecordPage(page, ref);
+  if(!rec){ out.error = 'not found by Accela public search'; return; }
+  Object.assign(out, rec);
+  const module = (/[?&]Module=(\w+)/.exec(url) || [])[1] || 'LandDevelopment';
+  const call = async (method, body) => {
+    const r = await fetch(`${url.split('?')[0]}/${method}`, { method: 'POST', signal: reqSignal(stop),
+      headers: { 'User-Agent': UA, Cookie: cookieHeader(jar), Referer: url, 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify(body) });
+    if(!r.ok) throw new Error(`${method} HTTP ${r.status}`);
+    return (await r.json()).d || '';
+  };
+  const [proc, tree] = await Promise.allSettled([
+    call('GetProcessingData', { agencyCode: AGENCY, moduleName: module }),
+    call('GetBuildCapTree', { moduleName: module, isShowAll: 'true' })
+  ]);
+  if(proc.status === 'fulfilled') out.tasks = parseProcessing(proc.value);
+  const rel = tree.status === 'fulfilled' ? parseRelated(tree.value) : [];
+  out.related = rel.filter(r => r.ref !== out.ref);
+  const self = rel.find(r => r.ref === out.ref);
+  out.opened = (self && self.opened) || out.tasks.flatMap(t => t.history.map(h => h.date)).filter(Boolean).sort()[0] || null;
+  // No review steps = no status. Without them an approved LDIRL whose record still reads "In Progress"
+  // would derive as "submitted" and the sync would write that over "done".
+  if(!out.tasks.length) out.error = 'review steps unavailable' + (proc.status === 'rejected' ? ' (' + proc.reason.message + ')' : '');
+  else out.ok = true;
+}
+
 async function lookup(ref, stop){
   const hit = cache.get(ref);
   if(hit && Date.now() - hit.at < CACHE_MS) return hit.data;
-  const jar = new Map();
   const out = { ref, ok: false, url: recordUrl(ref), status: null, type: null, address: null, project: null,
                 opened: null, tasks: [], related: [], error: null };
   try{
-    // Follow redirects by hand: the record page's ASP.NET session is what the two tab calls read.
-    let url = out.url, res, page = '';
-    for(let hop = 0; hop < 6; hop++){
-      res = await fetch(url, { redirect: 'manual', headers: { 'User-Agent': UA, Cookie: cookieHeader(jar) }, signal: reqSignal(stop) });
-      keepCookies(jar, res);
-      const loc = res.headers.get('location');
-      if(res.status >= 300 && res.status < 400 && loc){ url = new URL(loc, url).href; continue; }
-      page = await res.text();
-      break;
-    }
-    if(!res || !res.ok) throw new Error('Accela HTTP ' + (res && res.status));
-    const rec = parseRecordPage(page, ref);
-    if(!rec){ out.error = 'not found by Accela public search'; return out; }
-    Object.assign(out, rec);
-    const module = (/[?&]Module=(\w+)/.exec(url) || [])[1] || 'LandDevelopment';
-    const call = async (method, body) => {
-      const r = await fetch(`${url.split('?')[0]}/${method}`, { method: 'POST', signal: reqSignal(stop),
-        headers: { 'User-Agent': UA, Cookie: cookieHeader(jar), Referer: url, 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify(body) });
-      if(!r.ok) throw new Error(`${method} HTTP ${r.status}`);
-      return (await r.json()).d || '';
-    };
-    const [proc, tree] = await Promise.allSettled([
-      call('GetProcessingData', { agencyCode: AGENCY, moduleName: module }),
-      call('GetBuildCapTree', { moduleName: module, isShowAll: 'true' })
-    ]);
-    if(proc.status === 'fulfilled') out.tasks = parseProcessing(proc.value);
-    const rel = tree.status === 'fulfilled' ? parseRelated(tree.value) : [];
-    out.related = rel.filter(r => r.ref !== out.ref);
-    const self = rel.find(r => r.ref === out.ref);
-    out.opened = (self && self.opened) || out.tasks.flatMap(t => t.history.map(h => h.date)).filter(Boolean).sort()[0] || null;
-    // No review steps = no status. Without them an approved LDIRL whose record still reads "In Progress"
-    // would derive as "submitted" and the sync would write that over "done".
-    if(!out.tasks.length) out.error = 'review steps unavailable' + (proc.status === 'rejected' ? ' (' + proc.reason.message + ')' : '');
-    else out.ok = true;
+    if(apiReady()) await lookupApi(ref, stop, out);
+    else await lookupPage(ref, stop, out);
   }catch(e){
     out.error = String(e && e.message || e);
   }
